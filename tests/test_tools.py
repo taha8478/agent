@@ -1,102 +1,65 @@
-from types import SimpleNamespace
-
 import pytest
 
-from nemotron_agent import tools
-from nemotron_agent.tools import execute_tool, parse_test_command
+from nemotron_agent.tools import ToolContext, execute_tool, tool_specs
 
 
-@pytest.mark.parametrize("command", [
-    "pytest", "pytest -x tests/test_a.py", "python -m pytest -q", "npm test", "npm run build",
-    "npx vitest run", "cargo test", "go test ./...", "go test ...", "dotnet test", "PYTEST -q",
-])
-def test_allowed_commands(command):
-    assert parse_test_command(command)
+def test_tool_specs_are_well_formed():
+    specs = tool_specs()
+    names = [s["function"]["name"] for s in specs]
+    assert names == [
+        "list_project_files", "read_file", "search_code", "edit_file", "write_file", "run_tests",
+    ]  # fmt: skip
+    for s in specs:
+        params = s["function"]["parameters"]
+        assert set(params["required"]) <= set(params["properties"])
 
 
-@pytest.mark.parametrize("command", [
-    "", "pytest; rm -rf /", "pytest && whoami", "pytest | cat", "pytest > out.txt",
-    "pytest $(whoami)", "pytest `id`", "pytest\nwhoami", "pytest ../other",
-    "pytest --rootdir=/etc", "pytest C:\\Windows", "npm test --foo", "npm install",
-    "python -c print", "rm -rf /", "go test ./cmd", "pytestx", "pytest 'a b'",
-])
-def test_rejected_commands(command):
-    with pytest.raises(ValueError):
-        parse_test_command(command)
+def test_read_and_search_tools(ctx, project, make):
+    make(project, {"a.py": "one\ntwo\n"})
+    assert "a.py" in execute_tool("list_project_files", {}, ctx)
+    assert "     2\ttwo" in execute_tool("read_file", {"path": "a.py", "start_line": "2"}, ctx)
+    assert (
+        execute_tool("search_code", {"query": "TWO", "context_lines": 1}, ctx) == "a.py:1- one\na.py:2: two"
+    )
+    assert execute_tool("search_code", {"query": "t.o", "regex": "true"}, ctx) == "a.py:2: two"
 
 
-def test_run_tests_rejects_injection_without_asking(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: pytest.fail("must not prompt"))
-    out = execute_tool("run_tests", {"command": "pytest; echo hacked"}, tmp_path)
-    assert out.startswith("Rejected")
+def test_secrets_are_masked_in_file_contents_and_search(ctx, project, make):
+    token = "ghp_" + "a1B2" * 9
+    make(project, {"config.py": f'TOKEN_VALUE = "{token}"\nname = 1\n'})
+    for name, args in (("read_file", {"path": "config.py"}), ("search_code", {"query": "TOKEN"})):
+        out = execute_tool(name, args, ctx)
+        assert token not in out and "REDACTED" in out and "were masked" in out
 
 
-def test_run_tests_runs_without_shell_and_hides_api_key(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake_run(argv, **kwargs):
-        seen["argv"] = argv
-        seen.update(kwargs)
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
-
-    monkeypatch.setenv("NVIDIA_API_KEY", "super-secret")
-    monkeypatch.setattr(tools.shutil, "which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(tools.subprocess, "run", fake_run)
-    monkeypatch.setattr(tools, "confirm", lambda _: True)
-    out = execute_tool("run_tests", {"command": "pytest -q"}, tmp_path)
-    assert out.startswith("Exit code: 0")
-    assert seen["argv"] == ["/bin/pytest", "-q"]
-    assert not seen.get("shell")
-    assert "NVIDIA_API_KEY" not in seen["env"]
+def test_masking_can_be_disabled(project, make):
+    token = "ghp_" + "a1B2" * 9
+    make(project, {"config.py": f"x = '{token}'\n"})
+    ctx = ToolContext.create(project, redact=False)
+    assert token in execute_tool("read_file", {"path": "config.py"}, ctx)
 
 
-def test_run_tests_declined(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools.shutil, "which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(tools, "confirm", lambda _: False)
-    assert "declined" in execute_tool("run_tests", {"command": "pytest"}, tmp_path)
+def test_bad_arguments(ctx, project, make):
+    make(project, {"a.py": "x"})
+    with pytest.raises(ValueError, match="path"):
+        execute_tool("read_file", {}, ctx)
+    with pytest.raises(ValueError, match="integer"):
+        execute_tool("read_file", {"path": "a.py", "start_line": "abc"}, ctx)
+    with pytest.raises(ValueError, match="integer"):
+        execute_tool("read_file", {"path": "a.py", "start_line": True}, ctx)
+    assert execute_tool("nope", {}, ctx) == "Unknown tool."
 
 
-def test_write_new_file_and_backup_on_edit(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: True)
-    assert "File updated" in execute_tool("write_file", {"path": "pkg/a.py", "content": "x = 1\n"}, tmp_path)
-    assert (tmp_path / "pkg" / "a.py").read_text() == "x = 1\n"
-    out = execute_tool("write_file", {"path": "pkg/a.py", "content": "x = 2\n"}, tmp_path)
-    assert "Backup: .agent_backups/" in out
-    assert len(list((tmp_path / ".agent_backups").iterdir())) == 1
-    assert not list(tmp_path.rglob("*.agent-tmp"))
-
-
-def test_write_preserves_crlf(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: True)
-    (tmp_path / "a.txt").write_bytes(b"a\r\nb\r\n")
-    execute_tool("write_file", {"path": "a.txt", "content": "a\nc\n"}, tmp_path)
-    assert (tmp_path / "a.txt").read_bytes() == b"a\r\nc\r\n"
-
-
-def test_write_declined_changes_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: False)
-    (tmp_path / "a.txt").write_text("old")
-    out = execute_tool("write_file", {"path": "a.txt", "content": "new"}, tmp_path)
-    assert "declined" in out
-    assert (tmp_path / "a.txt").read_text() == "old"
-
-
-def test_write_identical_content_needs_no_approval(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: pytest.fail("must not prompt"))
-    (tmp_path / "a.txt").write_text("same\n")
-    assert "No changes" in execute_tool("write_file", {"path": "a.txt", "content": "same\n"}, tmp_path)
-
-
-def test_write_blocks_secrets_escape_and_bad_args(tmp_path, monkeypatch):
-    monkeypatch.setattr(tools, "confirm", lambda _: True)
-    for path in (".env", "../evil.py", "node_modules/x.js"):
-        with pytest.raises(ValueError):
-            execute_tool("write_file", {"path": path, "content": "x"}, tmp_path)
-    with pytest.raises(ValueError):
-        execute_tool("write_file", {"path": "a.py"}, tmp_path)  # missing content
-    out = execute_tool("write_file", {"path": "big.txt", "content": "x" * 600_000}, tmp_path)
-    assert out.startswith("Rejected")
-
-
-def test_unknown_tool(tmp_path):
-    assert execute_tool("nope", {}, tmp_path) == "Unknown tool."
+def test_context_applies_project_config(project, make):
+    make(
+        project,
+        {
+            ".nemotron.toml": '[agent]\nignore_dirs = ["vendor"]\nsandbox_image = "img"\n',
+            "vendor/x.py": "x",
+            "ok.py": "x",
+        },
+    )
+    ctx = ToolContext.create(project)
+    assert execute_tool("list_project_files", {}, ctx).splitlines() == [".nemotron.toml", "ok.py"]
+    assert ctx.sandbox_image == "img"
+    assert ToolContext.create(project, sandbox_image="other").sandbox_image == "other"

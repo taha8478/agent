@@ -1,2 +1,5 @@
 openai>=1.30.0
 python-dotenv>=1.0.1
+pathspec>=0.12
+rich>=13
+prompt_toolkit>=3

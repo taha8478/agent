@@ -1,0 +1,31 @@
+# Copy this file to .nemotron.toml in the ROOT OF THE PROJECT YOU WANT THE AGENT TO WORK ON
+# (not in this repository). Everything is optional.
+#
+# Security note: this file decides what the agent may run. The agent can read it but can
+# never modify it. Only add commands you trust, and be careful with .nemotron.toml files
+# that come from repositories you did not write.
+
+[agent]
+# Extra guidance added to the system prompt (max 4000 characters).
+instructions = """
+Use type hints and keep functions small.
+Run the test suite after every change.
+"""
+
+# Use a different model for this project (the --model flag still wins).
+# model = "nvidia/nemotron-3-ultra-550b-a55b"
+
+# Hide more from the agent, on top of the built-in rules and your .gitignore.
+ignore_dirs = ["vendor", "generated"]
+ignore_globs = ["*.min.js", "fixtures/**/*.json"]
+sensitive_names = ["vault.yaml"]
+# respect_gitignore = true
+
+# Whole commands (exact match, no shell characters) that run_tests may use in addition to
+# the built-in allowlist (pytest, npm test, cargo test, go test ./..., dotnet test, ...).
+extra_test_commands = ["make test", "tox -q"]
+
+# Used with --sandbox docker. The image must already contain your test tools and
+# dependencies, because the container has no network by default.
+# sandbox_image = "my-project-test:latest"
+# sandbox_network = "none"   # or "bridge" if tests need the network

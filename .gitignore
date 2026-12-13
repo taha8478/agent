@@ -23,3 +23,8 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Coverage / type checking
+.coverage
+htmlcov/
+.mypy_cache/
